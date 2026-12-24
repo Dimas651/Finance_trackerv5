@@ -1,0 +1,6 @@
+{
+  "name": "KasKu",
+  "description": "Aplikasi pencatat keuangan pribadi dengan pengatur budget, rencana anggaran, custom akun, laporan keuangan realtime yang dapat diunduh, dan integrasi Google Sheets.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
