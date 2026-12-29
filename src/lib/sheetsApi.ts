@@ -385,6 +385,148 @@ export const readAllFinanceData = async (
   };
 };
 
+export type MergeOperation<T extends { id: string }> =
+  | { type: 'upsert'; item: T }
+  | { type: 'upsertMany'; items: T[]; dedupeKey?: (item: T) => string }
+  | { type: 'delete'; id: string };
+
+export interface MergeResult<T> {
+  items: T[];
+  partnerChanged: boolean;
+  addedFromRemote: number;
+  skippedDuplicates: number;
+}
+
+const readSingleTabValues = async (
+  accessToken: string,
+  spreadsheetId: string,
+  tabName: string
+): Promise<unknown[][]> => {
+  const res = await apiFetch(
+    `${SHEETS_BASE_URL}/${spreadsheetId}/values/${encodeURIComponent(
+      `'${tabName}'!A1:J`
+    )}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`,
+    accessToken
+  );
+  return (res.values as unknown[][]) ?? [];
+};
+
+const parseAccounts = (values?: unknown[][]): Account[] =>
+  rowsToObjects(values).map((r) => ({
+    id: r.id,
+    nama: r.nama || 'Akun Tanpa Nama',
+    tipe: (r.tipe as AccountType) || 'Bank',
+    saldoAwal: parseNumber(r.saldoAwal),
+    nomorRef: r.nomorRef || '',
+    warna: r.warna || '#0f766e',
+    catatan: r.catatan || '',
+    aktif: parseBool(r.aktif),
+  }));
+
+const parseTransactions = (values?: unknown[][]): Transaction[] =>
+  rowsToObjects(values)
+    .map((r) => ({
+      id: r.id,
+      tanggal: r.tanggal || '',
+      tipe: (['pemasukan', 'pengeluaran', 'transfer'].includes(r.tipe)
+        ? r.tipe
+        : 'pengeluaran') as TransactionType,
+      kategori: r.kategori || 'Lainnya',
+      akunId: r.akunId || '',
+      tujuanAkunId: r.tujuanAkunId || '',
+      deskripsi: r.deskripsi || '',
+      jumlah: Math.abs(parseNumber(r.jumlah)),
+      catatan: r.catatan || '',
+    }))
+    .sort((a, b) => b.tanggal.localeCompare(a.tanggal));
+
+const parseBudgets = (values?: unknown[][]): Budget[] =>
+  rowsToObjects(values).map((r) => ({
+    id: r.id,
+    kategori: r.kategori || 'Lainnya',
+    bulan: r.bulan || '',
+    batas: Math.max(0, parseNumber(r.batas)),
+    catatan: r.catatan || '',
+  }));
+
+const parseBudgetPlans = (values?: unknown[][]): BudgetPlan[] =>
+  rowsToObjects(values).map((r) => ({
+    id: r.id,
+    nama: r.nama || 'Rencana Tanpa Nama',
+    periode: r.periode || '',
+    tipe: (['pengeluaran', 'pemasukan', 'tabungan'].includes(r.tipe)
+      ? r.tipe
+      : 'pengeluaran') as BudgetPlanType,
+    kategori: r.kategori || 'Lainnya',
+    target: Math.max(0, parseNumber(r.target)),
+    realisasiManual: Math.max(0, parseNumber(r.realisasiManual)),
+    jatuhTempo: r.jatuhTempo || '',
+    status: (['Direncanakan', 'Berjalan', 'Tercapai', 'Ditunda'].includes(r.status)
+      ? r.status
+      : 'Direncanakan') as BudgetPlanStatus,
+    catatan: r.catatan || '',
+  }));
+
+const applyMergeOperation = <T extends { id: string }>(
+  remoteItems: T[],
+  localSnapshotIds: Set<string>,
+  operation: MergeOperation<T>,
+  sortFn?: (a: T, b: T) => number
+): MergeResult<T> => {
+  const remoteMap = new Map(remoteItems.map((item) => [item.id, item]));
+  let addedFromRemote = 0;
+  for (const r of remoteItems) {
+    if (!localSnapshotIds.has(r.id)) addedFromRemote += 1;
+  }
+
+  let nextItems = [...remoteItems];
+  let skippedDuplicates = 0;
+
+  if (operation.type === 'upsert') {
+    const idx = nextItems.findIndex((i) => i.id === operation.item.id);
+    if (idx >= 0) {
+      nextItems[idx] = operation.item;
+    } else {
+      nextItems.unshift(operation.item);
+    }
+  } else if (operation.type === 'upsertMany') {
+    const existingDedupe = new Set(
+      operation.dedupeKey ? nextItems.map(operation.dedupeKey) : []
+    );
+    for (const candidate of operation.items) {
+      if (remoteMap.has(candidate.id)) {
+        skippedDuplicates += 1;
+        continue;
+      }
+      if (operation.dedupeKey) {
+        const key = operation.dedupeKey(candidate);
+        if (existingDedupe.has(key)) {
+          skippedDuplicates += 1;
+          continue;
+        }
+        existingDedupe.add(key);
+      }
+      nextItems.push(candidate);
+    }
+  } else if (operation.type === 'delete') {
+    nextItems = nextItems.filter((i) => i.id !== operation.id);
+  }
+
+  if (sortFn) {
+    nextItems.sort(sortFn);
+  }
+
+  const deletedFromRemote =
+    Array.from(localSnapshotIds).some((id) => !remoteMap.has(id));
+
+  return {
+    items: nextItems,
+    partnerChanged: addedFromRemote > 0 || deletedFromRemote,
+    addedFromRemote,
+    skippedDuplicates,
+  };
+};
+
 const replaceTabValues = async (
   accessToken: string,
   spreadsheetId: string,
@@ -412,27 +554,61 @@ const replaceTabValues = async (
   );
 };
 
+const accountToRow = (a: Account): (string | number | boolean)[] => [
+  sanitizeTextCell(a.id),
+  sanitizeTextCell(a.nama),
+  sanitizeTextCell(a.tipe),
+  Number(a.saldoAwal) || 0,
+  sanitizeTextCell(a.nomorRef),
+  sanitizeTextCell(a.warna),
+  sanitizeTextCell(a.catatan),
+  a.aktif ? 'TRUE' : 'FALSE',
+];
+
+const transactionToRow = (t: Transaction): (string | number | boolean)[] => [
+  sanitizeTextCell(t.id),
+  sanitizeTextCell(t.tanggal),
+  sanitizeTextCell(t.tipe),
+  sanitizeTextCell(t.kategori),
+  sanitizeTextCell(t.akunId),
+  sanitizeTextCell(t.deskripsi),
+  Number(t.jumlah) || 0,
+  sanitizeTextCell(t.catatan),
+  sanitizeTextCell(t.tujuanAkunId ?? ''),
+];
+
+const budgetToRow = (b: Budget): (string | number | boolean)[] => [
+  sanitizeTextCell(b.id),
+  sanitizeTextCell(b.kategori),
+  sanitizeTextCell(b.bulan),
+  Number(b.batas) || 0,
+  sanitizeTextCell(b.catatan),
+];
+
+const budgetPlanToRow = (p: BudgetPlan): (string | number | boolean)[] => [
+  sanitizeTextCell(p.id),
+  sanitizeTextCell(p.nama),
+  sanitizeTextCell(p.periode),
+  sanitizeTextCell(p.tipe),
+  sanitizeTextCell(p.kategori),
+  Number(p.target) || 0,
+  Number(p.realisasiManual) || 0,
+  sanitizeTextCell(p.jatuhTempo),
+  sanitizeTextCell(p.status),
+  sanitizeTextCell(p.catatan),
+];
+
 export const saveAccountsToSheet = async (
   accessToken: string,
   spreadsheetId: string,
   accounts: Account[]
 ) => {
-  const rows = accounts.map((a) => [
-    sanitizeTextCell(a.id),
-    sanitizeTextCell(a.nama),
-    sanitizeTextCell(a.tipe),
-    Number(a.saldoAwal) || 0,
-    sanitizeTextCell(a.nomorRef),
-    sanitizeTextCell(a.warna),
-    sanitizeTextCell(a.catatan),
-    a.aktif ? 'TRUE' : 'FALSE',
-  ]);
   await replaceTabValues(
     accessToken,
     spreadsheetId,
     SHEET_TABS.accounts,
     SHEET_HEADERS[SHEET_TABS.accounts],
-    rows
+    accounts.map(accountToRow)
   );
 };
 
@@ -441,23 +617,12 @@ export const saveTransactionsToSheet = async (
   spreadsheetId: string,
   transactions: Transaction[]
 ) => {
-  const rows = transactions.map((t) => [
-    sanitizeTextCell(t.id),
-    sanitizeTextCell(t.tanggal),
-    sanitizeTextCell(t.tipe),
-    sanitizeTextCell(t.kategori),
-    sanitizeTextCell(t.akunId),
-    sanitizeTextCell(t.deskripsi),
-    Number(t.jumlah) || 0,
-    sanitizeTextCell(t.catatan),
-    sanitizeTextCell(t.tujuanAkunId ?? ''),
-  ]);
   await replaceTabValues(
     accessToken,
     spreadsheetId,
     SHEET_TABS.transactions,
     SHEET_HEADERS[SHEET_TABS.transactions],
-    rows
+    transactions.map(transactionToRow)
   );
 };
 
@@ -466,19 +631,12 @@ export const saveBudgetsToSheet = async (
   spreadsheetId: string,
   budgets: Budget[]
 ) => {
-  const rows = budgets.map((b) => [
-    sanitizeTextCell(b.id),
-    sanitizeTextCell(b.kategori),
-    sanitizeTextCell(b.bulan),
-    Number(b.batas) || 0,
-    sanitizeTextCell(b.catatan),
-  ]);
   await replaceTabValues(
     accessToken,
     spreadsheetId,
     SHEET_TABS.budgets,
     SHEET_HEADERS[SHEET_TABS.budgets],
-    rows
+    budgets.map(budgetToRow)
   );
 };
 
@@ -487,23 +645,81 @@ export const saveBudgetPlansToSheet = async (
   spreadsheetId: string,
   plans: BudgetPlan[]
 ) => {
-  const rows = plans.map((p) => [
-    sanitizeTextCell(p.id),
-    sanitizeTextCell(p.nama),
-    sanitizeTextCell(p.periode),
-    sanitizeTextCell(p.tipe),
-    sanitizeTextCell(p.kategori),
-    Number(p.target) || 0,
-    Number(p.realisasiManual) || 0,
-    sanitizeTextCell(p.jatuhTempo),
-    sanitizeTextCell(p.status),
-    sanitizeTextCell(p.catatan),
-  ]);
   await replaceTabValues(
     accessToken,
     spreadsheetId,
     SHEET_TABS.budgetPlans,
     SHEET_HEADERS[SHEET_TABS.budgetPlans],
-    rows
+    plans.map(budgetPlanToRow)
   );
 };
+
+export const mergeAccountsInSheet = async (
+  accessToken: string,
+  spreadsheetId: string,
+  localSnapshot: Account[],
+  operation: MergeOperation<Account>
+): Promise<MergeResult<Account>> => {
+  const remoteRaw = await readSingleTabValues(accessToken, spreadsheetId, SHEET_TABS.accounts);
+  const remoteItems = parseAccounts(remoteRaw);
+  const result = applyMergeOperation(
+    remoteItems,
+    new Set(localSnapshot.map((a) => a.id)),
+    operation
+  );
+  await saveAccountsToSheet(accessToken, spreadsheetId, result.items);
+  return result;
+};
+
+export const mergeTransactionsInSheet = async (
+  accessToken: string,
+  spreadsheetId: string,
+  localSnapshot: Transaction[],
+  operation: MergeOperation<Transaction>
+): Promise<MergeResult<Transaction>> => {
+  const remoteRaw = await readSingleTabValues(accessToken, spreadsheetId, SHEET_TABS.transactions);
+  const remoteItems = parseTransactions(remoteRaw);
+  const result = applyMergeOperation(
+    remoteItems,
+    new Set(localSnapshot.map((t) => t.id)),
+    operation,
+    (a, b) => b.tanggal.localeCompare(a.tanggal)
+  );
+  await saveTransactionsToSheet(accessToken, spreadsheetId, result.items);
+  return result;
+};
+
+export const mergeBudgetsInSheet = async (
+  accessToken: string,
+  spreadsheetId: string,
+  localSnapshot: Budget[],
+  operation: MergeOperation<Budget>
+): Promise<MergeResult<Budget>> => {
+  const remoteRaw = await readSingleTabValues(accessToken, spreadsheetId, SHEET_TABS.budgets);
+  const remoteItems = parseBudgets(remoteRaw);
+  const result = applyMergeOperation(
+    remoteItems,
+    new Set(localSnapshot.map((b) => b.id)),
+    operation
+  );
+  await saveBudgetsToSheet(accessToken, spreadsheetId, result.items);
+  return result;
+};
+
+export const mergeBudgetPlansInSheet = async (
+  accessToken: string,
+  spreadsheetId: string,
+  localSnapshot: BudgetPlan[],
+  operation: MergeOperation<BudgetPlan>
+): Promise<MergeResult<BudgetPlan>> => {
+  const remoteRaw = await readSingleTabValues(accessToken, spreadsheetId, SHEET_TABS.budgetPlans);
+  const remoteItems = parseBudgetPlans(remoteRaw);
+  const result = applyMergeOperation(
+    remoteItems,
+    new Set(localSnapshot.map((p) => p.id)),
+    operation
+  );
+  await saveBudgetPlansToSheet(accessToken, spreadsheetId, result.items);
+  return result;
+};
+

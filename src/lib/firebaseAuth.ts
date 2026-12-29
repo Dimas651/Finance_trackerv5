@@ -13,11 +13,25 @@ export const SCOPES = ['https://www.googleapis.com/auth/spreadsheets'] as const;
 const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
 const auth = getAuth(app);
 
-const provider = new GoogleAuthProvider();
-for (const scope of SCOPES) {
-  provider.addScope(scope);
+export interface GoogleSignInOptions {
+  loginHint?: string | null;
+  forceAccountPicker?: boolean;
 }
-provider.setCustomParameters({ prompt: 'select_account' });
+
+const createProvider = (options?: GoogleSignInOptions) => {
+  const provider = new GoogleAuthProvider();
+  for (const scope of SCOPES) {
+    provider.addScope(scope);
+  }
+  if (options?.forceAccountPicker) {
+    provider.setCustomParameters({ prompt: 'select_account' });
+  } else if (options?.loginHint) {
+    provider.setCustomParameters({ login_hint: options.loginHint });
+  } else {
+    provider.setCustomParameters({ prompt: 'select_account' });
+  }
+  return provider;
+};
 
 let isSigningIn = false;
 // Strictly in-memory token cache — never persist in localStorage or sessionStorage.
@@ -25,7 +39,7 @@ let cachedAccessToken: string | null = null;
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
-  onAuthFailure?: () => void
+  onAuthFailure?: (persistedUser?: User | null) => void
 ) => {
   return onAuthStateChanged(auth, (user: User | null) => {
     if (user) {
@@ -33,21 +47,24 @@ export const initAuth = (
         onAuthSuccess?.(user, cachedAccessToken);
       } else if (!isSigningIn) {
         cachedAccessToken = null;
-        onAuthFailure?.();
+        onAuthFailure?.(user);
       }
     } else {
       cachedAccessToken = null;
-      onAuthFailure?.();
+      onAuthFailure?.(null);
     }
   });
 };
 
-export const googleSignIn = async (): Promise<{
+export const googleSignIn = async (
+  options?: GoogleSignInOptions
+): Promise<{
   user: User;
   accessToken: string;
 }> => {
   try {
     isSigningIn = true;
+    const provider = createProvider(options);
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {

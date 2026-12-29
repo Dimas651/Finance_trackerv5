@@ -17,6 +17,27 @@ interface ViewportMetrics {
   offsetTop: number;
 }
 
+let activeScrollLocks = 0;
+let savedBodyOverflow = '';
+
+function lockBodyScroll() {
+  if (activeScrollLocks === 0) {
+    const current = document.body.style.overflow;
+    savedBodyOverflow = current === 'hidden' ? '' : current;
+    document.body.style.overflow = 'hidden';
+  }
+  activeScrollLocks += 1;
+}
+
+function unlockBodyScroll() {
+  if (activeScrollLocks <= 0) return;
+  activeScrollLocks -= 1;
+  if (activeScrollLocks === 0) {
+    document.body.style.overflow = savedBodyOverflow;
+    savedBodyOverflow = '';
+  }
+}
+
 /**
  * Keyboard-safe responsive modal wrapper.
  * Tracks window.visualViewport so content never gets clipped behind mobile
@@ -33,7 +54,14 @@ export function ModalShell({
   titleId,
 }: ModalShellProps) {
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const disableCloseRef = useRef(disableClose);
   const [viewport, setViewport] = useState<ViewportMetrics | null>(null);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    disableCloseRef.current = disableClose;
+  }, [onClose, disableClose]);
 
   useEffect(() => {
     if (!open) return;
@@ -62,11 +90,12 @@ export function ModalShell({
     }
     window.addEventListener('resize', updateViewport);
 
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
+    lockBodyScroll();
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !disableClose) onClose();
+      if (e.key === 'Escape' && !disableCloseRef.current) {
+        onCloseRef.current();
+      }
     };
     window.addEventListener('keydown', onKeyDown);
 
@@ -76,10 +105,10 @@ export function ModalShell({
         vv.removeEventListener('scroll', updateViewport);
       }
       window.removeEventListener('resize', updateViewport);
-      document.body.style.overflow = prevOverflow;
+      unlockBodyScroll();
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, onClose, disableClose]);
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;

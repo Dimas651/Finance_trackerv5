@@ -7,11 +7,14 @@ import {
   ArrowLeftRight,
 } from 'lucide-react';
 import { GoogleSignInButton } from './GoogleSignInButton';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SignedOutLandingProps {
   onSignIn: () => void;
+  onSwitchAccount?: () => void;
   isSigningIn: boolean;
   notice?: string | null;
+  rememberedEmail?: string | null;
 }
 
 const FEATURES = [
@@ -49,8 +52,10 @@ const FEATURES = [
 
 export function SignedOutLanding({
   onSignIn,
+  onSwitchAccount,
   isSigningIn,
   notice,
+  rememberedEmail,
 }: SignedOutLandingProps) {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -104,9 +109,39 @@ export function SignedOutLanding({
               <GoogleSignInButton
                 onClick={onSignIn}
                 disabled={isSigningIn}
-                label={isSigningIn ? 'Menghubungkan...' : 'Masuk dengan Google'}
+                label={
+                  isSigningIn
+                    ? 'Menghubungkan...'
+                    : rememberedEmail
+                    ? 'Lanjutkan dengan Google'
+                    : 'Masuk dengan Google'
+                }
               />
+              <PWAInstallButton variant="outline" showManualGuideFallback />
             </div>
+
+            {rememberedEmail && !notice && (
+              <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+                <span>
+                  Terakhir masuk sebagai{' '}
+                  <strong className="font-medium text-slate-900">
+                    {rememberedEmail}
+                  </strong>
+                  . Ketuk tombol di atas untuk menyambungkan ulang akses Google
+                  Sheets.
+                </span>
+                {onSwitchAccount && (
+                  <button
+                    type="button"
+                    onClick={onSwitchAccount}
+                    disabled={isSigningIn}
+                    className="font-semibold text-teal-700 hover:underline disabled:opacity-50 whitespace-nowrap"
+                  >
+                    Ganti akun
+                  </button>
+                )}
+              </div>
+            )}
 
             {notice && (
               <p className="mt-4 max-w-lg text-sm font-medium text-red-700">

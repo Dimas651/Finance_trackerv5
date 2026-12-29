@@ -5,10 +5,15 @@ import {
   FilePlus2,
   Link2,
   Unlink,
+  Copy,
+  Check,
+  Users,
+  Smartphone,
 } from 'lucide-react';
 import type { SpreadsheetMeta, FinanceData } from '../types/finance';
 import { SHEET_TABS } from '../lib/sheetsApi';
 import { extractSpreadsheetId } from '../utils/format';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface SpreadsheetSettingsViewProps {
   meta: SpreadsheetMeta;
@@ -32,6 +37,17 @@ export function SpreadsheetSettingsView({
   const [newTitle, setNewTitle] = useState('KasKu - Finance Tracker');
   const [linkInput, setLinkInput] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(meta.url);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      setError('Tidak dapat menyalin otomatis. Silakan salin URL dari tombol Buka di Sheets.');
+    }
+  };
 
   const tabStats = [
     { name: SHEET_TABS.accounts, count: data.accounts.length, label: 'akun' },
@@ -157,6 +173,90 @@ export function SpreadsheetSettingsView({
             );
           })}
         </div>
+
+        <p className="mt-5 border-t border-slate-100 pt-4 text-xs text-slate-600">
+          Mode berbagi aman aktif · Gabung Otomatis & Auto-Sinkron (setiap 45
+          detik & saat kembali ke tab) melindungi data agar tidak saling
+          menimpa saat digunakan oleh 2 akun Google atau lebih.
+        </p>
+      </section>
+
+      {/* Shared / Couple Usage Guide */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-teal-700">
+              <Users className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Pakai Berdua dengan Pasangan / Email Lain
+              </h2>
+              <ol className="mt-2 space-y-1.5 text-xs leading-relaxed text-slate-600 list-decimal list-inside">
+                <li>
+                  Buka file di Google Sheets, klik <strong>Bagikan</strong>,
+                  lalu tambahkan email pasangan sebagai <strong>Editor</strong>.
+                </li>
+                <li>
+                  Salin link spreadsheet di bawah dan kirim ke pasangan kamu.
+                </li>
+                <li>
+                  Pasangan masuk dengan akun Google-nya, lalu pilih{' '}
+                  <strong>Hubungkan Spreadsheet Ada</strong> dan tempel link
+                  tersebut.
+                </li>
+              </ol>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={handleCopyUrl}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 self-start"
+          >
+            {copied ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-700" />
+                Link Tersalin
+              </>
+            ) : (
+              <>
+                <Copy className="h-3.5 w-3.5" />
+                Salin Link Sheets
+              </>
+            )}
+          </button>
+        </div>
+      </section>
+
+      {/* PWA Install Guide */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-teal-50 text-teal-700">
+              <Smartphone className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Pasang Aplikasi di HP (PWA)
+              </h2>
+              <p className="mt-1.5 max-w-xl text-xs leading-relaxed text-slate-600">
+                Tambahkan <strong>KasKu</strong> ke layar utama Android atau
+                iPhone agar bisa dibuka layar penuh seperti aplikasi biasa tanpa
+                kolom alamat browser. Untuk memasang dalam satu ketukan, buka
+                link aplikasi yang sudah dibagikan langsung di{' '}
+                <strong>Chrome</strong> (Android) atau <strong>Safari</strong>{' '}
+                (iOS), bukan di dalam preview Google AI Studio.
+              </p>
+            </div>
+          </div>
+          <div className="shrink-0 self-start">
+            <PWAInstallButton
+              variant="primary"
+              showManualGuideFallback
+              label="Pasang KasKu di HP"
+            />
+          </div>
+        </div>
       </section>
 
       {/* Switch or Create New */}
@@ -180,7 +280,7 @@ export function SpreadsheetSettingsView({
             value={linkInput}
             onChange={(e) => setLinkInput(e.target.value)}
             placeholder="https://docs.google.com/spreadsheets/d/..."
-            className="mt-4 w-full rounded-lg border border-slate-300 px-3.5 py-2 font-mono text-xs outline-none focus:border-teal-600"
+            className="mt-4 w-full rounded-lg border border-slate-300 px-3.5 py-2 font-mono text-base sm:text-xs outline-none focus:border-teal-600"
           />
           <button
             type="submit"
@@ -209,7 +309,7 @@ export function SpreadsheetSettingsView({
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
             placeholder="KasKu - Finance Tracker"
-            className="mt-4 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-sm outline-none focus:border-teal-600"
+            className="mt-4 w-full rounded-lg border border-slate-300 px-3.5 py-2 text-base sm:text-sm outline-none focus:border-teal-600"
           />
           <button
             type="submit"

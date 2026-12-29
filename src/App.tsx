@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
   LayoutDashboard,
@@ -28,11 +28,11 @@ import {
   createFinanceSpreadsheet,
   ensureRequiredTabs,
   fetchSpreadsheetMeta,
+  mergeAccountsInSheet,
+  mergeBudgetPlansInSheet,
+  mergeBudgetsInSheet,
+  mergeTransactionsInSheet,
   readAllFinanceData,
-  saveAccountsToSheet,
-  saveBudgetPlansToSheet,
-  saveBudgetsToSheet,
-  saveTransactionsToSheet,
 } from './lib/sheetsApi';
 import type {
   Account,
@@ -62,6 +62,8 @@ import { BudgetsView } from './components/BudgetsView';
 import { BudgetPlansView } from './components/BudgetPlansView';
 import { ReportsView } from './components/ReportsView';
 import { SpreadsheetSettingsView } from './components/SpreadsheetSettingsView';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineBanner } from './components/OfflineBanner';
 
 const NAV_ITEMS: {
   id: NavSection;
@@ -96,6 +98,9 @@ export default function App() {
   const [needsAuth, setNeedsAuth] = useState(true);
   const [user, setUser] = useState<User | null>(null);
   const [token, setToken] = useState<string | null>(null);
+  const [rememberedEmail, setRememberedEmail] = useState<string | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+  const [isReconnecting, setIsReconnecting] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
 
@@ -117,19 +122,32 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
 
+  const lastSyncAtRef = useRef<number>(0);
+  const isBusySyncRef = useRef<boolean>(false);
+
   const showToast = useCallback((kind: 'success' | 'error', text: string) => {
     setToast({ kind, text });
   }, []);
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 4000);
+    const timer = window.setTimeout(() => setToast(null), 4500);
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  const sheetMetaRef = useRef<SpreadsheetMeta | null>(null);
+  useEffect(() => {
+    sheetMetaRef.current = sheetMeta;
+  }, [sheetMeta]);
 
   const handleAuthExpired = useCallback(() => {
     clearAccessToken();
     setToken(null);
+    if (sheetMetaRef.current) {
+      // Keep the loaded workspace visible with an inline one-tap reconnect prompt
+      setSessionExpired(true);
+      return;
+    }
     setNeedsAuth(true);
     setAuthNotice(
       'Sesi Google berakhir. Silakan masuk kembali untuk melanjutkan sinkronisasi Google Sheets.'
@@ -137,26 +155,41 @@ export default function App() {
   }, []);
 
   const loadSpreadsheet = useCallback(
-    async (accessToken: string, spreadsheetId: string) => {
-      setLoadingSheet(true);
-      setSetupError(null);
+    async (
+      accessToken: string,
+      spreadsheetId: string,
+      options?: { silent?: boolean }
+    ) => {
+      if (isBusySyncRef.current) return;
+      isBusySyncRef.current = true;
+      const silent = Boolean(options?.silent);
+      if (!silent) {
+        setLoadingSheet(true);
+        setSetupError(null);
+      }
       try {
         const result = await readAllFinanceData(accessToken, spreadsheetId);
         setSheetMeta(result.meta);
         setData(result.data);
+        lastSyncAtRef.current = Date.now();
       } catch (err) {
         if (err instanceof AuthExpiredError) {
           handleAuthExpired();
           return;
         }
-        const msg =
-          err instanceof Error
-            ? err.message
-            : 'Gagal memuat data dari Google Sheets.';
-        setSetupError(msg);
-        showToast('error', msg);
+        if (!silent) {
+          const msg =
+            err instanceof Error
+              ? err.message
+              : 'Gagal memuat data dari Google Sheets.';
+          setSetupError(msg);
+          showToast('error', msg);
+        }
       } finally {
-        setLoadingSheet(false);
+        isBusySyncRef.current = false;
+        if (!silent) {
+          setLoadingSheet(false);
+        }
       }
     },
     [handleAuthExpired, showToast]
@@ -167,14 +200,26 @@ export default function App() {
       (signedInUser, accessToken) => {
         setUser(signedInUser);
         setToken(accessToken);
+        setRememberedEmail(signedInUser.email ?? null);
+        setSessionExpired(false);
         setNeedsAuth(false);
         setIsCheckingAuth(false);
       },
-      () => {
-        setUser(null);
+      (persistedUser) => {
         setToken(null);
+        if (sheetMetaRef.current && persistedUser) {
+          // If user already loaded data in this session, prompt inline reconnect
+          setUser(persistedUser);
+          setRememberedEmail(persistedUser.email ?? null);
+          setSessionExpired(true);
+          setIsCheckingAuth(false);
+          return;
+        }
+        setUser(null);
+        setRememberedEmail(persistedUser?.email ?? null);
         setSheetMeta(null);
         setData(EMPTY_DATA);
+        setSessionExpired(false);
         setNeedsAuth(true);
         setIsCheckingAuth(false);
       }
@@ -191,13 +236,49 @@ export default function App() {
     }
   }, [user, token, sheetMeta, loadSpreadsheet]);
 
-  const handleLogin = async () => {
+  // Auto-sync when returning to the tab and periodically while active
+  useEffect(() => {
+    if (!token || !sheetMeta || sessionExpired) return;
+    const spreadsheetId = sheetMeta.spreadsheetId;
+
+    const triggerSilentSync = (minAgeMs: number) => {
+      if (document.visibilityState !== 'visible') return;
+      if (confirmState?.open) return;
+      if (isBusySyncRef.current) return;
+      if (Date.now() - lastSyncAtRef.current < minAgeMs) return;
+      loadSpreadsheet(token, spreadsheetId, { silent: true });
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSilentSync(15_000);
+      }
+    };
+    const onFocus = () => triggerSilentSync(20_000);
+    const intervalId = window.setInterval(() => triggerSilentSync(45_000), 45_000);
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(intervalId);
+    };
+  }, [token, sheetMeta, sessionExpired, confirmState?.open, loadSpreadsheet]);
+
+  const handleLogin = async (forceAccountPicker = false) => {
     setIsLoggingIn(true);
     setAuthNotice(null);
     try {
-      const result = await googleSignIn();
+      const result = await googleSignIn({
+        loginHint: forceAccountPicker ? null : rememberedEmail,
+        forceAccountPicker,
+      });
       setUser(result.user);
       setToken(result.accessToken);
+      setRememberedEmail(result.user.email ?? null);
+      setSessionExpired(false);
       setNeedsAuth(false);
     } catch (err) {
       const message =
@@ -214,10 +295,43 @@ export default function App() {
     }
   };
 
+  const handleReconnect = useCallback(async () => {
+    setIsReconnecting(true);
+    try {
+      const result = await googleSignIn({
+        loginHint: user?.email ?? rememberedEmail,
+      });
+      setUser(result.user);
+      setToken(result.accessToken);
+      setRememberedEmail(result.user.email ?? null);
+      setSessionExpired(false);
+      setNeedsAuth(false);
+      showToast('success', 'Sesi Google Sheets berhasil disambungkan kembali.');
+      if (sheetMeta) {
+        await loadSpreadsheet(result.accessToken, sheetMeta.spreadsheetId, {
+          silent: true,
+        });
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Gagal menyambungkan ulang.';
+      if (!message.includes('popup-closed-by-user')) {
+        showToast(
+          'error',
+          'Gagal menyambungkan ulang ke Google. Pastikan pop-up diizinkan.'
+        );
+      }
+    } finally {
+      setIsReconnecting(false);
+    }
+  }, [user?.email, rememberedEmail, sheetMeta, loadSpreadsheet, showToast]);
+
   const handleLogout = async () => {
     await logout();
     setUser(null);
     setToken(null);
+    setRememberedEmail(null);
+    setSessionExpired(false);
     setSheetMeta(null);
     setData(EMPTY_DATA);
     setNeedsAuth(true);
@@ -337,23 +451,42 @@ export default function App() {
   };
 
   const handleRefresh = useCallback(() => {
-    if (!token || !sheetMeta) return;
+    if (!sheetMeta) return;
+    if (!token || sessionExpired) {
+      void handleReconnect();
+      return;
+    }
     loadSpreadsheet(token, sheetMeta.spreadsheetId);
-  }, [token, sheetMeta, loadSpreadsheet]);
+  }, [token, sheetMeta, sessionExpired, handleReconnect, loadSpreadsheet]);
 
   const executeSheetMutation = useCallback(
     async <T,>(
       runner: (accessToken: string, spreadsheetId: string) => Promise<T>,
-      successMsg: string
+      successMsg: string | ((result: T) => string),
+      syncAllAfter?: (result: T) => boolean
     ) => {
-      if (!token || !sheetMeta) return;
+      if (!sheetMeta) return;
+      if (!token || sessionExpired) {
+        setSessionExpired(true);
+        showToast(
+          'error',
+          'Sesi Google Sheets berakhir. Ketuk "Sambungkan Ulang" di atas lalu coba simpan kembali.'
+        );
+        return;
+      }
+      isBusySyncRef.current = true;
       setLoadingSheet(true);
+      let shouldSyncAll = false;
       try {
-        await runner(token, sheetMeta.spreadsheetId);
+        const result = await runner(token, sheetMeta.spreadsheetId);
+        lastSyncAtRef.current = Date.now();
         setSheetMeta((prev) =>
           prev ? { ...prev, lastSyncedAt: new Date().toISOString() } : prev
         );
-        showToast('success', successMsg);
+        const msg =
+          typeof successMsg === 'function' ? successMsg(result) : successMsg;
+        showToast('success', msg);
+        shouldSyncAll = Boolean(syncAllAfter?.(result));
       } catch (err) {
         if (err instanceof AuthExpiredError) {
           handleAuthExpired();
@@ -365,20 +498,19 @@ export default function App() {
             : 'Gagal menyimpan perubahan ke Google Sheets.';
         showToast('error', msg);
       } finally {
+        isBusySyncRef.current = false;
         setLoadingSheet(false);
       }
+      if (shouldSyncAll) {
+        // Silently pull updates from other tabs as well (e.g., partner added new accounts)
+        void loadSpreadsheet(token, sheetMeta.spreadsheetId, { silent: true });
+      }
     },
-    [token, sheetMeta, handleAuthExpired, showToast]
+    [token, sheetMeta, sessionExpired, handleAuthExpired, showToast, loadSpreadsheet]
   );
 
-  // Transaction CRUD with explicit confirmation dialog for Google Sheets writes
+  // Transaction CRUD with automatic read-merge-write for shared spreadsheets
   const handleSaveTransaction = (tx: Transaction, isEdit: boolean) => {
-    const nextList = (
-      isEdit
-        ? data.transactions.map((item) => (item.id === tx.id ? tx : item))
-        : [tx, ...data.transactions]
-    ).sort((a, b) => b.tanggal.localeCompare(a.tanggal));
-
     const accName =
       data.accounts.find((a) => a.id === tx.akunId)?.nama ?? 'Akun';
 
@@ -387,7 +519,7 @@ export default function App() {
       title: isEdit
         ? 'Perbarui Transaksi di Google Sheets?'
         : 'Simpan Transaksi ke Google Sheets?',
-      message: `Perubahan akan ditulis ke tab "${SHEET_TABS.transactions}" pada spreadsheet "${sheetMeta?.title}".`,
+      message: `Perubahan akan digabung otomatis dengan data terbaru di tab "${SHEET_TABS.transactions}" pada spreadsheet "${sheetMeta?.title}".`,
       details: [
         `${tx.tipe.toUpperCase()} · ${tx.deskripsi}`,
         `Nominal: ${formatIDR(tx.jumlah)} · Tanggal: ${tx.tanggal}`,
@@ -395,22 +527,36 @@ export default function App() {
       ],
       confirmLabel: isEdit ? 'Perbarui di Sheets' : 'Simpan ke Sheets',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveTransactionsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, transactions: nextList }));
-          setTxModalOpen(false);
-          setEditingTx(null);
-        }, isEdit ? 'Transaksi diperbarui di Google Sheets.' : 'Transaksi ditambahkan ke Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeTransactionsInSheet(tk, id, data.transactions, {
+              type: 'upsert',
+              item: tx,
+            });
+            setData((prev) => ({ ...prev, transactions: res.items }));
+            setTxModalOpen(false);
+            setEditingTx(null);
+            return res;
+          },
+          (res) =>
+            res.partnerChanged
+              ? isEdit
+                ? 'Transaksi diperbarui & otomatis digabung dengan data terbaru.'
+                : 'Transaksi ditambahkan & otomatis digabung dengan data terbaru.'
+              : isEdit
+              ? 'Transaksi diperbarui di Google Sheets.'
+              : 'Transaksi ditambahkan ke Google Sheets.',
+          (res) => res.partnerChanged
+        );
       },
     });
   };
 
   const handleDeleteTransaction = (tx: Transaction) => {
-    const nextList = data.transactions.filter((item) => item.id !== tx.id);
     setConfirmState({
       open: true,
       title: 'Hapus Transaksi dari Google Sheets?',
-      message: `Baris transaksi ini akan dihapus secara permanen dari tab "${SHEET_TABS.transactions}".`,
+      message: `Hanya baris transaksi ini yang akan dihapus dari tab "${SHEET_TABS.transactions}" tanpa menimpa catatan lain.`,
       details: [
         `${tx.deskripsi} · ${formatIDR(tx.jumlah)}`,
         `Tanggal: ${tx.tanggal} · Kategori: ${tx.kategori}`,
@@ -418,45 +564,65 @@ export default function App() {
       confirmLabel: 'Hapus Transaksi',
       tone: 'danger',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveTransactionsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, transactions: nextList }));
-        }, 'Transaksi dihapus dari Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeTransactionsInSheet(tk, id, data.transactions, {
+              type: 'delete',
+              id: tx.id,
+            });
+            setData((prev) => ({ ...prev, transactions: res.items }));
+            return res;
+          },
+          (res) =>
+            res.partnerChanged
+              ? 'Transaksi dihapus & data terbaru telah digabung.'
+              : 'Transaksi dihapus dari Google Sheets.',
+          (res) => res.partnerChanged
+        );
       },
     });
   };
 
   // Accounts CRUD
   const handleSaveAccount = (account: Account, isEdit: boolean) => {
-    const nextList = isEdit
-      ? data.accounts.map((a) => (a.id === account.id ? account : a))
-      : [...data.accounts, account];
-
     setConfirmState({
       open: true,
       title: isEdit
         ? 'Perbarui Akun di Google Sheets?'
         : 'Tambah Akun ke Google Sheets?',
-      message: `Data akan disimpan ke tab "${SHEET_TABS.accounts}" pada spreadsheet "${sheetMeta?.title}".`,
+      message: `Data akan digabung otomatis dengan tab "${SHEET_TABS.accounts}" pada spreadsheet "${sheetMeta?.title}".`,
       details: [
         `${account.nama} (${account.tipe})`,
         `Saldo Awal: ${formatIDR(account.saldoAwal)}`,
       ],
       confirmLabel: isEdit ? 'Perbarui Akun' : 'Simpan Akun',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveAccountsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, accounts: nextList }));
-        }, isEdit ? 'Akun diperbarui di Google Sheets.' : 'Akun baru disimpan ke Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeAccountsInSheet(tk, id, data.accounts, {
+              type: 'upsert',
+              item: account,
+            });
+            setData((prev) => ({ ...prev, accounts: res.items }));
+            return res;
+          },
+          (res) =>
+            res.partnerChanged
+              ? isEdit
+                ? 'Akun diperbarui & digabung dengan data terbaru.'
+                : 'Akun ditambahkan & digabung dengan data terbaru.'
+              : isEdit
+              ? 'Akun diperbarui di Google Sheets.'
+              : 'Akun baru disimpan ke Google Sheets.',
+          (res) => res.partnerChanged
+        );
       },
     });
   };
 
   const handleToggleArchiveAccount = (account: Account) => {
     const nextActive = !account.aktif;
-    const nextList = data.accounts.map((a) =>
-      a.id === account.id ? { ...a, aktif: nextActive } : a
-    );
+    const updatedAccount: Account = { ...account, aktif: nextActive };
     setConfirmState({
       open: true,
       title: nextActive ? 'Aktifkan Kembali Akun?' : 'Arsipkan Akun?',
@@ -465,10 +631,17 @@ export default function App() {
       }.`,
       confirmLabel: nextActive ? 'Aktifkan' : 'Arsipkan',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveAccountsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, accounts: nextList }));
-        }, nextActive ? 'Akun diaktifkan kembali.' : 'Akun diarsipkan.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeAccountsInSheet(tk, id, data.accounts, {
+              type: 'upsert',
+              item: updatedAccount,
+            });
+            setData((prev) => ({ ...prev, accounts: res.items }));
+            return res;
+          },
+          nextActive ? 'Akun diaktifkan kembali.' : 'Akun diarsipkan.'
+        );
       },
     });
   };
@@ -477,7 +650,6 @@ export default function App() {
     const usedCount = data.transactions.filter(
       (t) => t.akunId === account.id || t.tujuanAkunId === account.id
     ).length;
-    const nextList = data.accounts.filter((a) => a.id !== account.id);
     setConfirmState({
       open: true,
       title: 'Hapus Akun dari Google Sheets?',
@@ -488,41 +660,54 @@ export default function App() {
       confirmLabel: 'Hapus Akun',
       tone: 'danger',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveAccountsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, accounts: nextList }));
-        }, 'Akun dihapus dari Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeAccountsInSheet(tk, id, data.accounts, {
+              type: 'delete',
+              id: account.id,
+            });
+            setData((prev) => ({ ...prev, accounts: res.items }));
+            return res;
+          },
+          'Akun dihapus dari Google Sheets.'
+        );
       },
     });
   };
 
   // Budgets CRUD
   const handleSaveBudget = (budget: Budget, isEdit: boolean) => {
-    const nextList = isEdit
-      ? data.budgets.map((b) => (b.id === budget.id ? budget : b))
-      : [...data.budgets, budget];
     setConfirmState({
       open: true,
       title: isEdit
         ? 'Perbarui Budget di Google Sheets?'
         : 'Simpan Budget ke Google Sheets?',
-      message: `Data akan ditulis ke tab "${SHEET_TABS.budgets}".`,
+      message: `Data akan digabung otomatis dengan tab "${SHEET_TABS.budgets}".`,
       details: [
         `${budget.kategori} · ${formatMonthLabel(budget.bulan)}`,
         `Batas: ${formatIDR(budget.batas)}`,
       ],
       confirmLabel: isEdit ? 'Perbarui Budget' : 'Simpan Budget',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveBudgetsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, budgets: nextList }));
-        }, 'Budget tersimpan ke Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeBudgetsInSheet(tk, id, data.budgets, {
+              type: 'upsert',
+              item: budget,
+            });
+            setData((prev) => ({ ...prev, budgets: res.items }));
+            return res;
+          },
+          (res) =>
+            res.partnerChanged
+              ? 'Budget tersimpan & digabung dengan data terbaru.'
+              : 'Budget tersimpan ke Google Sheets.'
+        );
       },
     });
   };
 
   const handleDeleteBudget = (budget: Budget) => {
-    const nextList = data.budgets.filter((b) => b.id !== budget.id);
     setConfirmState({
       open: true,
       title: 'Hapus Budget?',
@@ -532,10 +717,17 @@ export default function App() {
       confirmLabel: 'Hapus Budget',
       tone: 'danger',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveBudgetsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, budgets: nextList }));
-        }, 'Budget dihapus dari Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeBudgetsInSheet(tk, id, data.budgets, {
+              type: 'delete',
+              id: budget.id,
+            });
+            setData((prev) => ({ ...prev, budgets: res.items }));
+            return res;
+          },
+          'Budget dihapus dari Google Sheets.'
+        );
       },
     });
   };
@@ -563,37 +755,47 @@ export default function App() {
       return;
     }
 
-    const nextList = [...data.budgets, ...toAdd];
     setConfirmState({
       open: true,
       title: 'Salin Budget Bulan Sebelumnya?',
       message: `${toAdd.length} pos budget dari ${formatMonthLabel(
         fromMonth
-      )} akan disalin ke ${formatMonthLabel(toMonth)} pada tab "${
+      )} akan digabung ke ${formatMonthLabel(toMonth)} pada tab "${
         SHEET_TABS.budgets
-      }".`,
+      }". Duplikat akan dilewati otomatis.`,
       details: toAdd.map((b) => `${b.kategori}: ${formatIDR(b.batas)}`),
       confirmLabel: `Salin ${toAdd.length} Budget`,
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveBudgetsToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, budgets: nextList }));
-        }, `${toAdd.length} budget berhasil disalin.`);
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeBudgetsInSheet(tk, id, data.budgets, {
+              type: 'upsertMany',
+              items: toAdd,
+              dedupeKey: (b) => `${b.bulan}__${b.kategori.toLowerCase()}`,
+            });
+            setData((prev) => ({ ...prev, budgets: res.items }));
+            return res;
+          },
+          (res) => {
+            const added = toAdd.length - res.skippedDuplicates;
+            if (res.skippedDuplicates > 0) {
+              return `${added} budget disalin (${res.skippedDuplicates} duplikat dilewati otomatis).`;
+            }
+            return `${added} budget berhasil disalin.`;
+          }
+        );
       },
     });
   };
 
   // Budget Plans CRUD
   const handleSavePlan = (plan: BudgetPlan, isEdit: boolean) => {
-    const nextList = isEdit
-      ? data.budgetPlans.map((p) => (p.id === plan.id ? plan : p))
-      : [...data.budgetPlans, plan];
     setConfirmState({
       open: true,
       title: isEdit
         ? 'Perbarui Rencana Anggaran?'
         : 'Simpan Rencana Anggaran ke Sheets?',
-      message: `Data akan ditulis ke tab "${SHEET_TABS.budgetPlans}".`,
+      message: `Data akan digabung otomatis dengan tab "${SHEET_TABS.budgetPlans}".`,
       details: [
         `${plan.nama} (${plan.periode})`,
         `Target: ${formatIDR(plan.target)} · Realisasi: ${formatIDR(
@@ -602,16 +804,25 @@ export default function App() {
       ],
       confirmLabel: isEdit ? 'Perbarui Rencana' : 'Simpan Rencana',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveBudgetPlansToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, budgetPlans: nextList }));
-        }, 'Rencana anggaran tersimpan ke Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeBudgetPlansInSheet(tk, id, data.budgetPlans, {
+              type: 'upsert',
+              item: plan,
+            });
+            setData((prev) => ({ ...prev, budgetPlans: res.items }));
+            return res;
+          },
+          (res) =>
+            res.partnerChanged
+              ? 'Rencana anggaran tersimpan & digabung dengan data terbaru.'
+              : 'Rencana anggaran tersimpan ke Google Sheets.'
+        );
       },
     });
   };
 
   const handleDeletePlan = (plan: BudgetPlan) => {
-    const nextList = data.budgetPlans.filter((p) => p.id !== plan.id);
     setConfirmState({
       open: true,
       title: 'Hapus Rencana Anggaran?',
@@ -619,10 +830,17 @@ export default function App() {
       confirmLabel: 'Hapus Rencana',
       tone: 'danger',
       onConfirm: async () => {
-        await executeSheetMutation(async (tk, id) => {
-          await saveBudgetPlansToSheet(tk, id, nextList);
-          setData((prev) => ({ ...prev, budgetPlans: nextList }));
-        }, 'Rencana anggaran dihapus dari Google Sheets.');
+        await executeSheetMutation(
+          async (tk, id) => {
+            const res = await mergeBudgetPlansInSheet(tk, id, data.budgetPlans, {
+              type: 'delete',
+              id: plan.id,
+            });
+            setData((prev) => ({ ...prev, budgetPlans: res.items }));
+            return res;
+          },
+          'Rencana anggaran dihapus dari Google Sheets.'
+        );
       },
     });
   };
@@ -658,11 +876,16 @@ export default function App() {
   // Signed-out state (no fake data)
   if (needsAuth) {
     return (
-      <SignedOutLanding
-        onSignIn={handleLogin}
-        isSigningIn={isLoggingIn}
-        notice={authNotice}
-      />
+      <>
+        <SignedOutLanding
+          onSignIn={() => handleLogin(false)}
+          onSwitchAccount={() => handleLogin(true)}
+          isSigningIn={isLoggingIn}
+          notice={authNotice}
+          rememberedEmail={rememberedEmail}
+        />
+        <OfflineBanner />
+      </>
     );
   }
 
@@ -693,6 +916,7 @@ export default function App() {
           state={confirmState}
           onClose={() => setConfirmState(null)}
         />
+        <OfflineBanner />
       </>
     );
   }
@@ -762,6 +986,7 @@ export default function App() {
             </p>
             <p className="truncate text-xs text-slate-500">{user?.email}</p>
           </div>
+          <PWAInstallButton variant="sidebar" label="Pasang di HP" />
           <button
             type="button"
             onClick={handleLogout}
@@ -817,6 +1042,36 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Inline Session Expired Reconnect Banner */}
+        {sessionExpired && (
+          <div className="mx-4 mt-4 sm:mx-6 lg:mx-8 no-print">
+            <div className="flex flex-col gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5 sm:items-center">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 sm:mt-0" />
+                <span>
+                  Sesi Google Sheets berakhir (otomatis setiap ±1 jam untuk
+                  keamanan). Data kamu tetap tampil — ketuk{' '}
+                  <strong>Sambungkan Ulang</strong> untuk melanjutkan simpan &
+                  sinkronisasi.
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleReconnect}
+                disabled={isReconnecting}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-amber-800 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-900 disabled:opacity-60 whitespace-nowrap shrink-0 self-start sm:self-auto"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${
+                    isReconnecting ? 'animate-spin' : ''
+                  }`}
+                />
+                {isReconnecting ? 'Menyambungkan...' : 'Sambungkan Ulang'}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Inline Toast Banner */}
         {toast && (
@@ -947,6 +1202,7 @@ export default function App() {
         state={confirmState}
         onClose={() => setConfirmState(null)}
       />
+      <OfflineBanner />
     </div>
   );
 }
