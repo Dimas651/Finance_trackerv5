@@ -11,10 +11,12 @@ import { PWAInstallButton } from './PWAInstallButton';
 
 interface SignedOutLandingProps {
   onSignIn: () => void;
+  onRedirectSignIn?: () => void;
   onSwitchAccount?: () => void;
   isSigningIn: boolean;
   notice?: string | null;
   rememberedEmail?: string | null;
+  showRedirectOption?: boolean;
 }
 
 const FEATURES = [
@@ -52,10 +54,12 @@ const FEATURES = [
 
 export function SignedOutLanding({
   onSignIn,
+  onRedirectSignIn,
   onSwitchAccount,
   isSigningIn,
   notice,
   rememberedEmail,
+  showRedirectOption = false,
 }: SignedOutLandingProps) {
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -147,6 +151,19 @@ export function SignedOutLanding({
               <p className="mt-4 max-w-lg text-sm font-medium text-red-700">
                 {notice}
               </p>
+            )}
+
+            {showRedirectOption && onRedirectSignIn && (
+              <div className="mt-3">
+                <button
+                  type="button"
+                  onClick={onRedirectSignIn}
+                  disabled={isSigningIn}
+                  className="text-xs font-semibold text-teal-700 underline underline-offset-2 hover:text-teal-800 disabled:opacity-50"
+                >
+                  Login tanpa pop-up (Mode Redirect untuk Aplikasi HP)
+                </button>
+              </div>
             )}
 
             <p className="mt-5 text-xs text-slate-500">

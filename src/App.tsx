@@ -20,6 +20,9 @@ import {
 import {
   initAuth,
   googleSignIn,
+  googleSignInWithRedirect,
+  isInIframe,
+  isStandalonePWA,
   logout,
   clearAccessToken,
 } from './lib/firebaseAuth';
@@ -288,7 +291,7 @@ export default function App() {
         setNeedsAuth(false);
         setIsCheckingAuth(false);
       },
-      (persistedUser) => {
+      (persistedUser, redirectError) => {
         setToken(null);
         if (sheetMetaRef.current && persistedUser) {
           // If user already loaded data in this session, prompt inline reconnect
@@ -303,6 +306,10 @@ export default function App() {
         setSheetMeta(null);
         setData(EMPTY_DATA);
         setSessionExpired(false);
+        if (redirectError) {
+          const msg = formatAuthError(redirectError);
+          if (msg) setAuthNotice(msg);
+        }
         setNeedsAuth(true);
         setIsCheckingAuth(false);
       }
@@ -392,6 +399,9 @@ export default function App() {
     if (code) {
       return `Tidak dapat masuk ke Google (${code}).`;
     }
+    if (message) {
+      return message;
+    }
     return 'Tidak dapat masuk ke Google. Pastikan pop-up diizinkan lalu coba lagi.';
   };
 
@@ -403,6 +413,10 @@ export default function App() {
         loginHint: forceAccountPicker ? null : rememberedEmail,
         forceAccountPicker,
       });
+      if (!result) {
+        // Redirect flow started on standalone PWA
+        return;
+      }
       setUser(result.user);
       setToken(result.accessToken);
       setRememberedEmail(result.user.email ?? null);
@@ -416,12 +430,30 @@ export default function App() {
     }
   };
 
+  const handleRedirectLogin = async () => {
+    setIsLoggingIn(true);
+    setAuthNotice(null);
+    try {
+      await googleSignInWithRedirect({
+        loginHint: rememberedEmail,
+      });
+    } catch (err) {
+      const msg = formatAuthError(err);
+      if (msg) setAuthNotice(msg);
+      setIsLoggingIn(false);
+    }
+  };
+
   const handleReconnect = useCallback(async () => {
     setIsReconnecting(true);
     try {
       const result = await googleSignIn({
         loginHint: user?.email ?? rememberedEmail,
       });
+      if (!result) {
+        // Redirect flow started on standalone PWA
+        return;
+      }
       setUser(result.user);
       setToken(result.accessToken);
       setRememberedEmail(result.user.email ?? null);
@@ -996,10 +1028,12 @@ export default function App() {
       <>
         <SignedOutLanding
           onSignIn={() => handleLogin(false)}
+          onRedirectSignIn={handleRedirectLogin}
           onSwitchAccount={() => handleLogin(true)}
           isSigningIn={isLoggingIn}
           notice={authNotice}
           rememberedEmail={rememberedEmail}
+          showRedirectOption={!isInIframe() && (isStandalonePWA() || Boolean(authNotice))}
         />
         <OfflineBanner />
       </>
