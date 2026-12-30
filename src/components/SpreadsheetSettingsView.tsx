@@ -14,11 +14,15 @@ import type { SpreadsheetMeta, FinanceData } from '../types/finance';
 import { SHEET_TABS } from '../lib/sheetsApi';
 import { extractSpreadsheetId } from '../utils/format';
 import { PWAInstallButton } from './PWAInstallButton';
+import { DailyReminderCard } from './DailyReminderCard';
+import type { ReminderSettings } from '../utils/reminder';
 
 interface SpreadsheetSettingsViewProps {
   meta: SpreadsheetMeta;
   data: FinanceData;
   syncing: boolean;
+  reminderSettings: ReminderSettings;
+  onChangeReminderSettings: (next: ReminderSettings) => void;
   onRefresh: () => void;
   onCreateNew: (title: string) => Promise<void>;
   onSwitchSpreadsheet: (spreadsheetId: string) => Promise<void>;
@@ -29,6 +33,8 @@ export function SpreadsheetSettingsView({
   meta,
   data,
   syncing,
+  reminderSettings,
+  onChangeReminderSettings,
   onRefresh,
   onCreateNew,
   onSwitchSpreadsheet,
@@ -258,6 +264,12 @@ export function SpreadsheetSettingsView({
           </div>
         </div>
       </section>
+
+      {/* Daily Transaction Reminder */}
+      <DailyReminderCard
+        settings={reminderSettings}
+        onChange={onChangeReminderSettings}
+      />
 
       {/* Switch or Create New */}
       <div className="grid grid-cols-1 gap-6 md:grid-cols-2">

@@ -15,6 +15,7 @@ import {
   X,
   CheckCircle2,
   AlertCircle,
+  Bell,
 } from 'lucide-react';
 import {
   initAuth,
@@ -50,7 +51,15 @@ import {
   formatMonthLabel,
   generateId,
   getCurrentMonthKey,
+  getTodayISO,
 } from './utils/format';
+import {
+  isReminderTimePassed,
+  loadReminderSettings,
+  saveReminderSettings,
+  sendBrowserReminderNotification,
+  type ReminderSettings,
+} from './utils/reminder';
 import { SignedOutLanding } from './components/SignedOutLanding';
 import { SpreadsheetSetupView } from './components/SpreadsheetSetupView';
 import { ConfirmDialog } from './components/ConfirmDialog';
@@ -121,6 +130,15 @@ export default function App() {
 
   const [confirmState, setConfirmState] = useState<ConfirmState | null>(null);
   const [toast, setToast] = useState<ToastMessage | null>(null);
+  const [reminderSettings, setReminderSettings] = useState<ReminderSettings>(
+    () => loadReminderSettings()
+  );
+  const [reminderNowTick, setReminderNowTick] = useState<number>(() => Date.now());
+
+  const updateReminderSettings = useCallback((next: ReminderSettings) => {
+    setReminderSettings(next);
+    saveReminderSettings(next);
+  }, []);
 
   const lastSyncAtRef = useRef<number>(0);
   const isBusySyncRef = useRef<boolean>(false);
@@ -139,6 +157,71 @@ export default function App() {
   useEffect(() => {
     sheetMetaRef.current = sheetMeta;
   }, [sheetMeta]);
+
+  const todayISO = getTodayISO();
+  const hasTodayTransaction = useMemo(
+    () => data.transactions.some((tx) => tx.tanggal === todayISO),
+    [data.transactions, todayISO]
+  );
+
+  // Check daily reminder every 30s and when app becomes visible
+  useEffect(() => {
+    if (!reminderSettings.enabled) return;
+
+    const tick = () => setReminderNowTick(Date.now());
+    const intervalId = window.setInterval(tick, 30_000);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') tick();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [reminderSettings.enabled]);
+
+  const reminderIsDue = useMemo(() => {
+    if (!sheetMeta || !reminderSettings.enabled) return false;
+    if (hasTodayTransaction) return false;
+    if (reminderSettings.lastDismissedDate === todayISO) return false;
+    return isReminderTimePassed(
+      reminderSettings.time,
+      new Date(reminderNowTick)
+    );
+  }, [
+    sheetMeta,
+    reminderSettings.enabled,
+    reminderSettings.lastDismissedDate,
+    reminderSettings.time,
+    hasTodayTransaction,
+    todayISO,
+    reminderNowTick,
+  ]);
+
+  // Fire browser/PWA notification once per day when reminder time arrives
+  useEffect(() => {
+    if (!reminderIsDue) return;
+    if (reminderSettings.lastNotifiedDate === todayISO) return;
+    if (
+      typeof window === 'undefined' ||
+      !('Notification' in window) ||
+      Notification.permission !== 'granted'
+    ) {
+      return;
+    }
+
+    const updated: ReminderSettings = {
+      ...reminderSettings,
+      lastNotifiedDate: todayISO,
+    };
+    setReminderSettings(updated);
+    saveReminderSettings(updated);
+    void sendBrowserReminderNotification(
+      'Waktunya Catat Transaksi — KasKu',
+      `Pengingat pukul ${reminderSettings.time}: belum ada transaksi yang tercatat hari ini.`
+    );
+  }, [reminderIsDue, reminderSettings, todayISO]);
 
   const handleAuthExpired = useCallback(() => {
     clearAccessToken();
@@ -267,6 +350,51 @@ export default function App() {
     };
   }, [token, sheetMeta, sessionExpired, confirmState?.open, loadSpreadsheet]);
 
+  const formatAuthError = (err: unknown): string | null => {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code ?? '')
+        : '';
+    const message = err instanceof Error ? err.message : '';
+    const host =
+      typeof window !== 'undefined' ? window.location.hostname : '';
+
+    if (
+      code === 'auth/popup-closed-by-user' ||
+      message.includes('popup-closed-by-user')
+    ) {
+      return 'Proses masuk dibatalkan. Silakan coba lagi.';
+    }
+    if (
+      code === 'auth/cancelled-popup-request' ||
+      message.includes('cancelled-popup-request')
+    ) {
+      return null;
+    }
+    if (
+      code === 'auth/unauthorized-domain' ||
+      message.includes('unauthorized-domain')
+    ) {
+      return `Domain "${host}" belum diizinkan untuk login Google. Tambahkan domain tersebut di Firebase Console → Authentication → Settings → Authorized domains.`;
+    }
+    if (
+      code === 'auth/popup-blocked' ||
+      message.includes('popup-blocked')
+    ) {
+      return 'Pop-up login diblokir oleh browser. Izinkan pop-up untuk situs ini lalu coba lagi.';
+    }
+    if (
+      code === 'auth/network-request-failed' ||
+      message.includes('network-request-failed')
+    ) {
+      return 'Koneksi jaringan bermasalah saat menghubungi Google. Periksa internet lalu coba lagi.';
+    }
+    if (code) {
+      return `Tidak dapat masuk ke Google (${code}).`;
+    }
+    return 'Tidak dapat masuk ke Google. Pastikan pop-up diizinkan lalu coba lagi.';
+  };
+
   const handleLogin = async (forceAccountPicker = false) => {
     setIsLoggingIn(true);
     setAuthNotice(null);
@@ -281,15 +409,8 @@ export default function App() {
       setSessionExpired(false);
       setNeedsAuth(false);
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Gagal masuk dengan Google.';
-      if (message.includes('popup-closed-by-user')) {
-        setAuthNotice('Proses masuk dibatalkan. Silakan coba lagi.');
-      } else {
-        setAuthNotice(
-          'Tidak dapat masuk ke Google. Pastikan pop-up diizinkan lalu coba lagi.'
-        );
-      }
+      const msg = formatAuthError(err);
+      if (msg) setAuthNotice(msg);
     } finally {
       setIsLoggingIn(false);
     }
@@ -313,13 +434,9 @@ export default function App() {
         });
       }
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Gagal menyambungkan ulang.';
-      if (!message.includes('popup-closed-by-user')) {
-        showToast(
-          'error',
-          'Gagal menyambungkan ulang ke Google. Pastikan pop-up diizinkan.'
-        );
+      const msg = formatAuthError(err);
+      if (msg && !msg.includes('dibatalkan')) {
+        showToast('error', msg);
       }
     } finally {
       setIsReconnecting(false);
@@ -1103,6 +1220,43 @@ export default function App() {
           </div>
         )}
 
+        {/* Inline Daily Reminder Banner */}
+        {reminderIsDue && (
+          <div className="mx-4 mt-4 sm:mx-6 lg:mx-8 no-print">
+            <div className="flex flex-col gap-3 rounded-lg border border-teal-200 bg-teal-50/80 px-4 py-3 text-xs text-teal-950 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex items-start gap-2.5 sm:items-center">
+                <Bell className="mt-0.5 h-4 w-4 shrink-0 text-teal-700 sm:mt-0" />
+                <span>
+                  Pengingat pukul <strong>{reminderSettings.time}</strong>: belum
+                  ada transaksi yang dicatat hari ini. Yuk catat pemasukan atau
+                  pengeluaranmu!
+                </span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openAddTxModal('pengeluaran')}
+                  className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap"
+                >
+                  Catat Sekarang
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateReminderSettings({
+                      ...reminderSettings,
+                      lastDismissedDate: todayISO,
+                    })
+                  }
+                  className="rounded-lg border border-teal-200 bg-white px-3 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-50 whitespace-nowrap"
+                >
+                  Ingatkan Besok
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 lg:px-8">
           {activeNav === 'ringkasan' && (
             <OverviewView
@@ -1175,6 +1329,8 @@ export default function App() {
               meta={sheetMeta}
               data={data}
               syncing={loadingSheet || setupBusy}
+              reminderSettings={reminderSettings}
+              onChangeReminderSettings={updateReminderSettings}
               onRefresh={handleRefresh}
               onCreateNew={handleCreateSpreadsheet}
               onSwitchSpreadsheet={handleConnectExisting}
