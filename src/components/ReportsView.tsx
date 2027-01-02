@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import {
   ResponsiveContainer,
   AreaChart,
@@ -8,7 +8,13 @@ import {
   Tooltip,
   CartesianGrid,
 } from 'recharts';
-import { FileSpreadsheet, Download, Printer } from 'lucide-react';
+import {
+  FileSpreadsheet,
+  Download,
+  Printer,
+  ChevronDown,
+  ChevronRight,
+} from 'lucide-react';
 import type {
   Account,
   Budget,
@@ -50,7 +56,16 @@ export function ReportsView({
   );
   const [customStart, setCustomStart] = useState(`${selectedMonth}-01`);
   const [customEnd, setCustomEnd] = useState(`${selectedMonth}-31`);
+  const [expandedCategory, setExpandedCategory] = useState<string | null>(null);
   const selectedYear = selectedMonth.slice(0, 4);
+
+  const accountNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of accounts) {
+      map.set(acc.id, acc.nama);
+    }
+    return map;
+  }, [accounts]);
 
   const { periodStart, periodEnd, periodLabel, filteredTx } = useMemo(() => {
     let start = `${selectedMonth}-01`;
@@ -94,17 +109,34 @@ export function ReportsView({
   }, [filteredTx]);
 
   const categoryBreakdown = useMemo(() => {
-    const map = new Map<string, { income: number; expense: number; count: number }>();
+    const map = new Map<
+      string,
+      { income: number; expense: number; count: number; items: Transaction[] }
+    >();
     for (const t of filteredTx) {
       if (t.tipe === 'transfer') continue;
-      const prev = map.get(t.kategori) ?? { income: 0, expense: 0, count: 0 };
+      const prev = map.get(t.kategori) ?? {
+        income: 0,
+        expense: 0,
+        count: 0,
+        items: [],
+      };
       if (t.tipe === 'pemasukan') prev.income += t.jumlah;
       if (t.tipe === 'pengeluaran') prev.expense += t.jumlah;
       prev.count += 1;
+      prev.items.push(t);
       map.set(t.kategori, prev);
     }
     return Array.from(map.entries())
-      .map(([kategori, v]) => ({ kategori, ...v, net: v.income - v.expense }))
+      .map(([kategori, v]) => ({
+        kategori,
+        ...v,
+        items: v.items.sort((a, b) => {
+          const cmp = b.tanggal.localeCompare(a.tanggal);
+          return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+        }),
+        net: v.income - v.expense,
+      }))
       .sort((a, b) => b.expense + b.income - (a.expense + a.income));
   }, [filteredTx]);
 
@@ -379,6 +411,9 @@ export function ReportsView({
           <h2 className="text-sm font-semibold text-slate-900">
             Rincian per Kategori
           </h2>
+          <p className="mt-0.5 text-xs text-slate-500 no-print">
+            Ketuk kategori untuk melihat daftar transaksi di dalamnya
+          </p>
         </div>
         {categoryBreakdown.length === 0 ? (
           <p className="px-6 py-10 text-center text-sm text-slate-500">
@@ -397,30 +432,125 @@ export function ReportsView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {categoryBreakdown.map((row) => (
-                  <tr key={row.kategori} className="hover:bg-slate-50/70">
-                    <td className="px-6 py-3 font-medium text-slate-900">
-                      {row.kategori}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs text-slate-600 tabular-nums">
-                      {row.count}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs text-emerald-700 tabular-nums">
-                      {row.income > 0 ? formatIDR(row.income) : '-'}
-                    </td>
-                    <td className="px-4 py-3 text-right font-mono text-xs text-red-700 tabular-nums">
-                      {row.expense > 0 ? formatIDR(row.expense) : '-'}
-                    </td>
-                    <td
-                      className={`px-6 py-3 text-right font-mono text-xs font-semibold tabular-nums ${
-                        row.net >= 0 ? 'text-teal-800' : 'text-red-700'
-                      }`}
-                    >
-                      {row.net >= 0 ? '+' : ''}
-                      {formatIDR(row.net)}
-                    </td>
-                  </tr>
-                ))}
+                {categoryBreakdown.map((row) => {
+                  const isExpanded = expandedCategory === row.kategori;
+                  const toggleRow = () =>
+                    setExpandedCategory((prev) =>
+                      prev === row.kategori ? null : row.kategori
+                    );
+                  return (
+                    <Fragment key={row.kategori}>
+                      <tr
+                        onClick={toggleRow}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            toggleRow();
+                          }
+                        }}
+                        tabIndex={0}
+                        aria-expanded={isExpanded}
+                        className={`cursor-pointer transition-colors ${
+                          isExpanded
+                            ? 'bg-teal-50/60'
+                            : 'hover:bg-slate-50/80'
+                        }`}
+                      >
+                        <td className="px-6 py-3 font-medium text-slate-900">
+                          <div className="flex items-center gap-2">
+                            {isExpanded ? (
+                              <ChevronDown className="h-4 w-4 shrink-0 text-teal-700 no-print" />
+                            ) : (
+                              <ChevronRight className="h-4 w-4 shrink-0 text-slate-400 no-print" />
+                            )}
+                            <span>{row.kategori}</span>
+                          </div>
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs text-slate-600 tabular-nums">
+                          {row.count}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs text-emerald-700 tabular-nums">
+                          {row.income > 0 ? formatIDR(row.income) : '-'}
+                        </td>
+                        <td className="px-4 py-3 text-right font-mono text-xs text-red-700 tabular-nums">
+                          {row.expense > 0 ? formatIDR(row.expense) : '-'}
+                        </td>
+                        <td
+                          className={`px-6 py-3 text-right font-mono text-xs font-semibold tabular-nums ${
+                            row.net >= 0 ? 'text-teal-800' : 'text-red-700'
+                          }`}
+                        >
+                          {row.net >= 0 ? '+' : ''}
+                          {formatIDR(row.net)}
+                        </td>
+                      </tr>
+
+                      {isExpanded && (
+                        <tr className="bg-slate-50/80">
+                          <td colSpan={5} className="px-4 py-3 sm:px-8 sm:py-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5">
+                              <p className="text-xs font-semibold text-slate-700">
+                                Daftar Transaksi: {row.kategori} ({row.count})
+                              </p>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  downloadTransactionsCSV(
+                                    row.items,
+                                    accounts,
+                                    `transaksi-${row.kategori
+                                      .toLowerCase()
+                                      .replace(/[^a-z0-9]+/g, '-')}-${periodLabel
+                                      .toLowerCase()
+                                      .replace(/[^a-z0-9]+/g, '-')}`
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap no-print"
+                              >
+                                <Download className="h-3 w-3" />
+                                CSV Kategori Ini
+                              </button>
+                            </div>
+                            <ul className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white">
+                              {row.items.map((tx) => {
+                                const accName =
+                                  accountNameMap.get(tx.akunId) ?? 'Akun';
+                                const isIncome = tx.tipe === 'pemasukan';
+                                return (
+                                  <li
+                                    key={tx.id}
+                                    className="flex flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="text-xs font-medium text-slate-900">
+                                        {tx.deskripsi}
+                                      </p>
+                                      <p className="mt-0.5 text-xs text-slate-500">
+                                        {formatDateID(tx.tanggal)} · {accName}
+                                        {tx.catatan ? ` · ${tx.catatan}` : ''}
+                                      </p>
+                                    </div>
+                                    <span
+                                      className={`font-mono text-xs font-semibold tabular-nums whitespace-nowrap shrink-0 ${
+                                        isIncome
+                                          ? 'text-emerald-700'
+                                          : 'text-red-700'
+                                      }`}
+                                    >
+                                      {isIncome ? '+' : '-'}
+                                      {formatIDR(tx.jumlah)}
+                                    </span>
+                                  </li>
+                                );
+                              })}
+                            </ul>
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
               </tbody>
             </table>
           </div>
